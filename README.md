@@ -10,7 +10,7 @@ framework. 1.58-bit ternary weight quantization + BitNet v2 Hadamard-based
 activation quantization. Straight-through estimator (STE) gradients throughout.
 
 > Papers: [BitNet b1.58](https://arxiv.org/abs/2402.17764) (Ma et al., 2024),
-> [BitNet v2](https://arxiv.org/abs/2504.15056) (Ma et al., 2025).
+> [BitNet v2](https://arxiv.org/abs/2504.18415) (Wang et al., 2025).
 
 ## Install
 
