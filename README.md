@@ -1,5 +1,6 @@
 # burn-bitnet — BitNet Quantization for Burn
 
+[![CI](https://github.com/sehaxe/burn-bitnet/actions/workflows/ci.yml/badge.svg)](https://github.com/sehaxe/burn-bitnet/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/burn-bitnet)](https://crates.io/crates/burn-bitnet)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Burn](https://img.shields.io/badge/Burn-0.21-orange.svg)](https://burn.dev)
