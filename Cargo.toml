@@ -1,0 +1,22 @@
+[package]
+name = "burn-bitnet"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+description = "BitNet quantization family for Burn — b1.58 ternary weights + v2 Hadamard activations"
+keywords = ["burn", "bitnet", "quantization", "hadamard", "1-bit"]
+repository = "https://github.com/sehaxe/burn-bitnet"
+homepage = "https://github.com/sehaxe/burn-bitnet"
+readme = "README.md"
+
+[features]
+default = ["std"]
+std = ["burn/std", "burn-tensor/std"]
+
+[dependencies]
+burn = { version = "0.21", default-features = false }
+burn-tensor = "0.21"
+
+[dev-dependencies]
+burn-ndarray = { version = "0.21", features = ["blas-openblas"] }
+burn = { version = "0.21", features = ["ndarray"] }
