@@ -1,4 +1,4 @@
-# burn-bitnet — BitNet Quantization for Burn
+# burn-bitnet - BitNet Quantization for Burn
 
 [![CI](https://github.com/sehaxe/burn-bitnet/actions/workflows/ci.yml/badge.svg)](https://github.com/sehaxe/burn-bitnet/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/burn-bitnet)](https://crates.io/crates/burn-bitnet)
