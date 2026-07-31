@@ -1,4 +1,4 @@
-//! # burn-bitnet — BitNet quantization family for Burn
+//! # burn-bitnet - BitNet quantization family for Burn
 //!
 //! | Function | Reference | What |
 //! |----------|-----------|------|
@@ -89,16 +89,14 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
             .mul_scalar(127.0)
             .round()
             .clamp(-128.0, 127.0);
-        fast_walsh_hadamard(q.div(scale).mul_scalar(1.0 / 127.0))
+        fast_walsh_hadamard(q.clone().mul(scale.clone()).div_scalar(127.0))
     } else {
+        // BitNet v2: 4-bit uses per-token ABSMEAN scale (the Hadamard rotation
+        // suppresses outliers so absmean is safe). q = round(x/scale) already
+        // lands in [-8,7] (no x127 pre-scaling — that's the absmax convention).
         let scale = rotated.clone().abs().mean_dim(1).clamp_min(1e-12);
-        let q = rotated
-            .clone()
-            .div(scale.clone())
-            .mul_scalar(7.0)
-            .round()
-            .clamp(-8.0, 7.0);
-        fast_walsh_hadamard(q.div(scale).mul_scalar(1.0 / 7.0))
+        let q = rotated.clone().div(scale.clone()).round().clamp(-8.0, 7.0);
+        fast_walsh_hadamard(q.mul(scale))
     };
     let y = deq_rot.reshape([b, t, d]);
     let base = x.clone().detach();
@@ -180,33 +178,25 @@ mod tests {
     }
 
     #[test]
-    fn v2_4bit_finite() {
-        let q = quantize_4bit(Tensor::<B, 3>::random(
-            [1, 8, 32],
-            Distribution::Normal(0.0, 1.0),
-            &dev(),
-        ));
-        assert!(q
-            .into_data()
-            .bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .all(|v| v.is_finite()));
+    fn v2_4bit_roundtrip() {
+        let x = Tensor::<B, 3>::random([2, 8, 32], Distribution::Normal(0.0, 1.0), &dev());
+        let q = quantize_4bit(x.clone());
+        let rel_err: f32 = (x - q).powf_scalar(2.0).mean().into_scalar();
+        assert!(
+            rel_err < 0.1,
+            "4-bit roundtrip mse {rel_err} (scale must multiply, not divide)"
+        );
     }
 
     #[test]
-    fn v2_8bit_finite() {
-        let q = quantize_8bit(Tensor::<B, 3>::random(
-            [2, 16, 128],
-            Distribution::Normal(0.0, 1.0),
-            &dev(),
-        ));
-        assert!(q
-            .into_data()
-            .bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .all(|v| v.is_finite()));
+    fn v2_8bit_roundtrip() {
+        let x = Tensor::<B, 3>::random([2, 16, 128], Distribution::Normal(0.0, 1.0), &dev());
+        let q = quantize_8bit(x.clone());
+        let rel_err: f32 = (x - q).powf_scalar(2.0).mean().into_scalar();
+        assert!(
+            rel_err < 0.002,
+            "8-bit roundtrip mse {rel_err} (scale must multiply, not divide)"
+        );
     }
 
     #[test]
