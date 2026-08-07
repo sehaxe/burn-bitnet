@@ -154,6 +154,27 @@ mod tests {
     }
 
     #[test]
+    fn quant4_matches_ref() {
+        type B = Cuda;
+        let device = Default::default();
+        for d in [64usize, 127, 512] {
+            let n = 32;
+            let x: Tensor<B, 2> =
+                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
+            let scale = x.clone().abs().mean_dim(1).clamp_min(1e-12);
+            let r = x
+                .clone()
+                .div(scale.clone())
+                .round()
+                .clamp(-8.0, 7.0)
+                .mul(scale);
+            let k = crate::fwt_cuda::quant4_cuda::<B>(x.clone()).expect("kernel runs");
+            let diff: f32 = (r - k).abs().max().into_scalar();
+            assert!(diff < 1e-4, "d={d} max diff {diff}");
+        }
+    }
+
+    #[test]
     #[ignore]
     fn quant8_bench() {
         type B = Cuda;
@@ -273,6 +294,7 @@ fn quant8_kernel<F: Float>(
     total: u32,
     d: u32,
     #[comptime] threads: u32,
+    #[comptime] bits: u32,
 ) {
     let flat = CUBE_POS_X as usize; // global flat thread
     let t = UNIT_POS_X as usize;
@@ -285,15 +307,32 @@ fn quant8_kernel<F: Float>(
         if s < F::new(1.0e-12_f32) {
             s = F::new(1.0e-12_f32);
         }
-        let inv = F::new(127.0_f32) / s;
+        let inv = if bits == 8 {
+            F::new(127.0_f32) / s
+        } else {
+            F::new(1.0_f32) / s
+        };
         let mut q = (x[idx] * inv).round();
-        if q < F::new(-128.0_f32) {
-            q = F::new(-128.0_f32);
+        if bits == 8 {
+            if q < F::new(-128.0_f32) {
+                q = F::new(-128.0_f32);
+            }
+            if q > F::new(127.0_f32) {
+                q = F::new(127.0_f32);
+            }
+        } else {
+            if q < F::new(-8.0_f32) {
+                q = F::new(-8.0_f32);
+            }
+            if q > F::new(7.0_f32) {
+                q = F::new(7.0_f32);
+            }
         }
-        if q > F::new(127.0_f32) {
-            q = F::new(127.0_f32);
-        }
-        out[idx] = q * s * (F::new(1.0_f32) / F::new(127.0_f32));
+        out[idx] = if bits == 8 {
+            q * s * (F::new(1.0_f32) / F::new(127.0_f32))
+        } else {
+            q * s
+        };
     }
 }
 /// Fused 8-bit quantize on the bare CUDA backend. `scale [n]` is precomputed
@@ -351,6 +390,71 @@ pub fn quant8_cuda<B: Backend>(x: Tensor<B, 2>) -> Option<Tensor<B, 2>> {
             (n * p) as u32,
             p as u32,
             threads,
+            8,
+        );
+    }
+    if p != d {
+        Some(out.slice([0..n, 0..d]))
+    } else {
+        Some(out)
+    }
+}
+
+/// Fused 4-bit absmean quantize (BitNet v2): scale = mean|x| per row, then
+/// round(x/scale).clamp(-8, 7)·scale in one launch.
+pub fn quant4_cuda<B: Backend>(x: Tensor<B, 2>) -> Option<Tensor<B, 2>> {
+    use burn_cubecl::tensor::CubeTensor;
+    if TypeId::of::<B>() != TypeId::of::<CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>>() {
+        return None;
+    }
+    let [n, d] = x.dims();
+    let p = d.next_power_of_two();
+    let x_pad = if p != d {
+        Tensor::<B, 2>::cat(
+            vec![x.clone(), Tensor::<B, 2>::zeros([n, p - d], &x.device())],
+            1,
+        )
+    } else {
+        x.clone()
+    };
+    let cube = |t: &Tensor<B, 2>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+        let prim = t.clone().into_primitive().tensor();
+        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
+        Some(c.clone())
+    };
+    let cube1 = |t: &Tensor<B, 1>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+        let prim = t.clone().into_primitive().tensor();
+        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
+        Some(c.clone())
+    };
+    let scale = x.clone().abs().mean_dim(1).clamp_min(1e-12).reshape([n]);
+    let x_c = cube(&x_pad)?;
+    let s_c = cube1(&scale)?;
+    let client = x_c.client.clone();
+    let out = Tensor::<B, 2>::empty([n, p], &x.device());
+    let out_c = cube(&out)?;
+
+    let threads = 256u32;
+    let total = (n * p) as u32;
+    let cubes = total.div_ceil(threads);
+    let cube_dim = CubeDim {
+        x: threads,
+        y: 1,
+        z: 1,
+    };
+    let cube_count = CubeCount::Static(cubes, 1, 1);
+    unsafe {
+        quant8_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+            &client,
+            cube_count,
+            cube_dim,
+            ArrayArg::from_raw_parts(x_c.handle, n * p),
+            ArrayArg::from_raw_parts(s_c.handle, n),
+            ArrayArg::from_raw_parts(out_c.handle, n * p),
+            total,
+            p as u32,
+            threads,
+            4,
         );
     }
     if p != d {

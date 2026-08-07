@@ -113,6 +113,16 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
         // BitNet v2: 4-bit uses per-token ABSMEAN scale (the Hadamard rotation
         // suppresses outliers so absmean is safe). q = round(x/scale) already
         // lands in [-8,7] (no x127 pre-scaling — that's the absmax convention).
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(quant) = crate::fwt_cuda::quant4_cuda::<B>(rotated.clone()) {
+                return x.clone().add(
+                    fast_walsh_hadamard(quant)
+                        .reshape([b, t, d])
+                        .sub(x.clone().detach()),
+                );
+            }
+        }
         let scale = rotated.clone().abs().mean_dim(1).clamp_min(1e-12);
         let q = rotated.clone().div(scale.clone()).round().clamp(-8.0, 7.0);
         fast_walsh_hadamard(q.mul(scale))
