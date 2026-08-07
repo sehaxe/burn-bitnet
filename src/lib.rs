@@ -6,11 +6,20 @@
 //! | `activation_quant_8bit` | b1.58 (2024) | absmax -> 8-bit |
 //! | `bitnet_v2_quantize` | v2 (2025) | Hadamard + absmax/absmean |
 //! | `fast_walsh_hadamard` | v2 (2025) | FWHT O(n log n) |
+
+#[cfg(feature = "cuda")]
+pub mod fwt_cuda;
 use burn::tensor::{backend::Backend, Tensor};
 
 pub fn fast_walsh_hadamard<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     let [n, d] = x.dims();
     let p = d.next_power_of_two();
+    #[cfg(feature = "cuda")]
+    {
+        if let Some(r) = crate::fwt_cuda::fwt_cuda::<B>(x.clone(), p) {
+            return r;
+        }
+    }
     let dev = x.device();
     let (x_pad, was_padded) = if p != d {
         (

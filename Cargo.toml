@@ -12,10 +12,14 @@ readme = "README.md"
 [features]
 default = ["std"]
 std = ["burn/std", "burn-tensor/std"]
+cuda = ["dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl"]
 
 [dependencies]
 burn = { version = "0.21", default-features = false }
 burn-tensor = "0.21"
+burn-cuda = { version = "0.21", optional = true, default-features = false }
+burn-cubecl = { version = "0.21", optional = true }
+cubecl = { version = "0.10", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 burn-ndarray = { version = "0.21", features = ["blas-openblas"] }
