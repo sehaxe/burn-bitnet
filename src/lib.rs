@@ -91,6 +91,16 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
     let flat = x.clone().reshape([b * t, d]);
     let rotated = fast_walsh_hadamard(flat);
     let deq_rot = if bits >= 8 {
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(quant) = crate::fwt_cuda::quant8_cuda::<B>(rotated.clone()) {
+                return x.clone().add(
+                    fast_walsh_hadamard(quant)
+                        .reshape([b, t, d])
+                        .sub(x.clone().detach()),
+                );
+            }
+        }
         let scale = rotated.clone().abs().max_dim(1).clamp_min(1e-12);
         let q = rotated
             .clone()

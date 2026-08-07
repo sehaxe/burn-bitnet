@@ -155,6 +155,35 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn quant8_bench() {
+        type B = Cuda;
+        let device = Default::default();
+        let (n, d) = (256usize, 1024);
+        let x: Tensor<B, 2> =
+            Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
+        for _ in 0..10 {
+            let _ = crate::fwt_cuda::quant8_cuda::<B>(x.clone());
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = crate::fwt_cuda::quant8_cuda::<B>(x.clone());
+        }
+        let tk = t0.elapsed() / 50;
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = quant8_ref(x.clone());
+        }
+        let tr = t0.elapsed() / 10;
+        println!(
+            "quant8: kernel {:?} vs tensor {:?} ({:.0}x)",
+            tk,
+            tr,
+            tr.as_secs_f64() / tk.as_secs_f64()
+        );
+    }
+
+    #[test]
+    #[ignore]
     fn fwt_bench() {
         type B = Cuda;
         let device = Default::default();
@@ -184,6 +213,32 @@ mod tests {
         }
     }
 
+    fn quant8_ref<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+        let scale = x.clone().abs().max_dim(1).clamp_min(1e-12);
+        let q = x
+            .clone()
+            .div(scale.clone())
+            .mul_scalar(127.0)
+            .round()
+            .clamp(-128.0, 127.0);
+        q.mul(scale).div_scalar(127.0)
+    }
+
+    #[test]
+    fn quant8_matches_ref() {
+        type B = Cuda;
+        let device = Default::default();
+        for d in [64usize, 128, 127, 512, 2048] {
+            let n = 64;
+            let x: Tensor<B, 2> =
+                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
+            let r = quant8_ref(x.clone());
+            let k = crate::fwt_cuda::quant8_cuda::<B>(x.clone()).expect("kernel runs");
+            let diff: f32 = (r - k).abs().max().into_scalar();
+            assert!(diff < 1e-4, "d={d} max diff {diff}");
+        }
+    }
+
     #[test]
     fn fwt_matches_ref() {
         type B = Cuda;
@@ -204,5 +259,103 @@ mod tests {
                 assert!(id < 1e-3, "d={d} identity diff {id}");
             }
         }
+    }
+}
+
+/// Fused 8-bit absmax quantize: `x [n, d]` → `round(x/scale·127).clamp·scale/127`,
+/// `scale = max|x|` per row. One cube per row; shared-memory row max + a
+/// per-element quantize pass. Returns the iFWT input without the ~7 tensor ops.
+#[cube(launch_unchecked)]
+fn quant8_kernel<F: Float>(
+    x: &Array<F>,       // [n, stride]
+    scale: &Array<F>,   // [n] (per-row, precomputed)
+    out: &mut Array<F>, // [n, stride]
+    total: u32,
+    d: u32,
+    #[comptime] threads: u32,
+) {
+    let flat = CUBE_POS_X as usize; // global flat thread
+    let t = UNIT_POS_X as usize;
+    let d = d as usize;
+    let threads = threads as usize;
+    let idx = flat * threads + t;
+    if idx < (total as usize) {
+        let row = idx / d;
+        let mut s = scale[row];
+        if s < F::new(1.0e-12_f32) {
+            s = F::new(1.0e-12_f32);
+        }
+        let inv = F::new(127.0_f32) / s;
+        let mut q = (x[idx] * inv).round();
+        if q < F::new(-128.0_f32) {
+            q = F::new(-128.0_f32);
+        }
+        if q > F::new(127.0_f32) {
+            q = F::new(127.0_f32);
+        }
+        out[idx] = q * s * (F::new(1.0_f32) / F::new(127.0_f32));
+    }
+}
+/// Fused 8-bit quantize on the bare CUDA backend. `scale [n]` is precomputed
+/// with `abs().max_dim(1)` (one tensor op); the kernel does the elementwise
+/// round/clamp/rescale in a single launch. Returns `None` otherwise.
+pub fn quant8_cuda<B: Backend>(x: Tensor<B, 2>) -> Option<Tensor<B, 2>> {
+    use burn_cubecl::tensor::CubeTensor;
+    if TypeId::of::<B>() != TypeId::of::<CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>>() {
+        return None;
+    }
+    let [n, d] = x.dims();
+    let p = d.next_power_of_two();
+    let x_pad = if p != d {
+        Tensor::<B, 2>::cat(
+            vec![x.clone(), Tensor::<B, 2>::zeros([n, p - d], &x.device())],
+            1,
+        )
+    } else {
+        x.clone()
+    };
+    let cube = |t: &Tensor<B, 2>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+        let prim = t.clone().into_primitive().tensor();
+        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
+        Some(c.clone())
+    };
+    let scale = x.clone().abs().max_dim(1).clamp_min(1e-12).reshape([n]);
+    let cube1 = |t: &Tensor<B, 1>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+        let prim = t.clone().into_primitive().tensor();
+        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
+        Some(c.clone())
+    };
+    let x_c = cube(&x_pad)?;
+    let s_c = cube1(&scale)?;
+    let client = x_c.client.clone();
+    let out = Tensor::<B, 2>::empty([n, p], &x.device());
+    let out_c = cube(&out)?;
+
+    let threads = 256u32;
+    let total = (n * d) as u32;
+    let cubes = total.div_ceil(threads);
+    let cube_dim = CubeDim {
+        x: threads,
+        y: 1,
+        z: 1,
+    };
+    let cube_count = CubeCount::Static(cubes, 1, 1);
+    unsafe {
+        quant8_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+            &client,
+            cube_count,
+            cube_dim,
+            ArrayArg::from_raw_parts(x_c.handle, n * p),
+            ArrayArg::from_raw_parts(s_c.handle, n),
+            ArrayArg::from_raw_parts(out_c.handle, n * p),
+            (n * p) as u32,
+            p as u32,
+            threads,
+        );
+    }
+    if p != d {
+        Some(out.slice([0..n, 0..d]))
+    } else {
+        Some(out)
     }
 }
