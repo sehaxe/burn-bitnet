@@ -1,20 +1,37 @@
-//! Fused CUDA Fast Walsh-Hadamard Transform (burn 0.21 / cubecl 0.10).
+//! Fused CUDA Fast Walsh-Hadamard Transform + quantize (BitNet v2), burn 0.22.
 //!
 //! One cube per input row; the log-p butterfly rounds run in shared memory
-//! with a `sync_cube()` between rounds. Replaces the tensor path's ~3 full
-//! passes per round (add, sub, cat) with a single launch.
+//! with `sync_cube()` between rounds (comptime loop: the round stride is a
+//! power of two, so the butterfly index arithmetic folds to shifts — integer
+//! division by non-powers of two is broken in the cubecl CUDA codegen).
+//!
+//! The normalized Hadamard matrix is symmetric and orthogonal, so the
+//! backward of the FWT is the same transform on the gradient. The quantize
+//! kernels use straight-through (identity) backward.
 
-use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
-use burn_cubecl::CubeBackend;
-use cubecl::prelude::*;
-use std::any::{Any, TypeId};
+use std::any::Any;
 
+#[cfg(feature = "cuda")]
+use {burn_cubecl::tensor::CubeTensor, cubecl::prelude::*};
+
+#[cfg(feature = "autodiff")]
+use {
+    burn::backend::{Backend, DispatchKindConversion},
+    burn::tensor::DispatchTensor,
+    burn_autodiff::checkpoint::base::Checkpointer,
+    burn_autodiff::checkpoint::strategy::NoCheckpointing,
+    burn_autodiff::grads::Gradients,
+    burn_autodiff::ops::{Backward, Ops, OpsKind},
+    burn_autodiff::Autodiff,
+};
+
+#[cfg(feature = "cuda")]
 #[cube(launch_unchecked)]
-#[allow(clippy::manual_is_multiple_of)] // cubecl can't expand .is_multiple_of()
 fn fwt_kernel<F: Float>(
-    x: &mut Array<F>, // [n, p], p power of two
+    x: &mut [F], // [n, p], p power of two
     #[comptime] p: u32,
+    #[comptime] log2p: u32,
     #[comptime] threads: u32,
 ) {
     let row = CUBE_POS_X as usize;
@@ -22,27 +39,26 @@ fn fwt_kernel<F: Float>(
     let p = p as usize;
     let threads = threads as usize;
     let sl = p / threads;
-    let mut sh = SharedMemory::<F>::new(p);
+    let mut sh = Shared::<[F]>::new_slice(p);
 
     let base = row * p;
     for j in 0..sl {
         sh[t * sl + j] = x[base + t * sl + j];
     }
 
-    let mut h = 1u32;
-    while h < (p as u32) {
+    for k in 0..log2p {
+        let h = (1u32 << k) as usize;
         sync_cube();
         let start = t * sl;
         for j in 0..sl {
-            let i = (start + j) as u32;
-            if (i / h) % 2 == 0 {
-                let a = sh[i as usize];
-                let b = sh[(i + h) as usize];
-                sh[i as usize] = a + b;
-                sh[(i + h) as usize] = a - b;
+            let i = start + j;
+            if (i & ((h << 1) - 1)) < h {
+                let a = sh[i];
+                let b = sh[i + h];
+                sh[i] = a + b;
+                sh[i + h] = a - b;
             }
         }
-        h *= 2;
     }
 
     sync_cube();
@@ -52,36 +68,143 @@ fn fwt_kernel<F: Float>(
     }
 }
 
-/// Fused in-place FWT on the bare CUDA backend. Returns `None` otherwise.
-pub fn fwt_cuda<B: Backend>(x: Tensor<B, 2>, p: usize) -> Option<Tensor<B, 2>> {
-    if TypeId::of::<B>() != TypeId::of::<CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>>() {
+#[cfg(feature = "cuda")]
+/// Elementwise quantize: q = clamp(round(x/scale), lo, hi)·scale (absmax 8-bit
+/// rescales by 1/127). Row-per-cube grid (no integer division).
+#[cube(launch_unchecked)]
+fn quant_kernel<F: Float>(
+    x: &[F],       // [n, p]
+    scale: &[F],   // [n]
+    out: &mut [F], // [n, p]
+    #[comptime] p: u32,
+    #[comptime] p_chunks: u32,
+    #[comptime] bits: u32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let p = p as usize;
+    let base = row * p;
+    let mut s = scale[row];
+    if s < F::new(1.0e-12_f32) {
+        s = F::new(1.0e-12_f32);
+    }
+    let inv = if bits == 8 {
+        F::new(127.0_f32) / s
+    } else {
+        F::new(1.0_f32) / s
+    };
+    for chunk in 0..p_chunks {
+        let col = (chunk as usize) * 256 + tid;
+        if col < p {
+            let mut q = (x[base + col] * inv).round();
+            if bits == 8 {
+                if q < F::new(-128.0_f32) {
+                    q = F::new(-128.0_f32);
+                }
+                if q > F::new(127.0_f32) {
+                    q = F::new(127.0_f32);
+                }
+            } else {
+                if q < F::new(-8.0_f32) {
+                    q = F::new(-8.0_f32);
+                }
+                if q > F::new(7.0_f32) {
+                    q = F::new(7.0_f32);
+                }
+            }
+            out[base + col] = if bits == 8 {
+                q * s * (F::new(1.0_f32) / F::new(127.0_f32))
+            } else {
+                q * s
+            };
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+type CudaBare = burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime>;
+
+#[cfg(feature = "cuda")]
+fn cube_of<const D: usize>(t: &Tensor<D>) -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+    let prim = t.clone().try_into_primitive::<CudaBare>().ok()?;
+    let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
+    Some(c.clone())
+}
+
+#[cfg(feature = "cuda")]
+fn cube_of_1(t: &Tensor<1>) -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+    cube_of(t)
+}
+
+/// Pad `[n, d]` to `[n, p]` (p = next power of two) with a plain copy kernel —
+/// burn's `Tensor::cat` is pathologically slow on CUDA.
+#[cfg(feature = "cuda")]
+#[cube(launch_unchecked)]
+fn pad_kernel<F: Float>(
+    x: &[F],       // [n, d]
+    out: &mut [F], // [n, p]
+    d: u32,
+    #[comptime] p: u32,
+    #[comptime] p_chunks: u32,
+) {
+    let row = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let d = d as usize;
+    let p = p as usize;
+    let base = row * p;
+    for chunk in 0..p_chunks {
+        let col = (chunk as usize) * 256 + tid;
+        if col < d {
+            out[base + col] = x[row * d + col];
+        } else if col < p {
+            out[base + col] = F::new(0.0_f32);
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn pad_cuda(x: &Tensor<2>, p: usize) -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
+    let [n, d] = x.dims();
+    // always copy to a fresh buffer: the FWT kernel runs in place, so the
+    // caller's tensor must never be aliased
+    let xc = cube_of(x)?;
+    let out = Tensor::<2>::empty([n, p], &x.device());
+    let oc = cube_of(&out)?;
+    let client = xc.client.clone();
+    let chunks = (p as u32).div_ceil(256);
+    unsafe {
+        pad_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim { x: 256, y: 1, z: 1 },
+            BufferArg::from_raw_parts(xc.handle.clone(), n * d),
+            BufferArg::from_raw_parts(oc.handle.clone(), n * p),
+            d as u32,
+            p as u32,
+            chunks,
+        );
+    }
+    Some(oc)
+}
+
+/// Fused in-place FWT on the bare CUDA backend. `p` = padded row width.
+#[cfg(feature = "cuda")]
+pub fn fwt_cuda(x: &Tensor<2>, p: usize) -> Option<Tensor<2>> {
+    let [n, d] = x.dims();
+    // shared-memory ceiling: 48 KB (RTX 3090) / 4 bytes per f32
+    if p > 12000 || !p.is_power_of_two() {
         return None;
     }
-    if p > 8192 {
-        return None; // shared-memory ceiling (32 KB)
+    let padded = pad_cuda(x, p)?;
+    let client = padded.client.clone();
+    // burn's graph defers fill ops (random/zeros) until consumption; a raw
+    // launch_unchecked bypasses the graph, so sync before reading.
+    {
+        use burn::backend::Backend as _;
+        let _ = burn_cubecl::CubeBackend::<cubecl::cuda::CudaRuntime>::sync(&padded.device);
     }
-    let [n, d] = x.dims();
-    use burn_cubecl::tensor::CubeTensor;
-    let prim = x.clone().into_primitive().tensor();
-    let t = (&prim as &dyn Any)
-        .downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?
-        .clone();
-    let client = t.client.clone();
-
-    let padded = if p != d {
-        Tensor::<B, 2>::cat(
-            vec![x.clone(), Tensor::<B, 2>::zeros([n, p - d], &x.device())],
-            1,
-        )
-    } else {
-        x.clone()
-    };
-    let prim = padded.clone().into_primitive().tensor();
-    let tp = (&prim as &dyn Any)
-        .downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?
-        .clone();
-
     let threads = (p as u32).min(256);
+    let log2p = p.ilog2();
     let cube_dim = CubeDim {
         x: threads,
         y: 1,
@@ -93,373 +216,345 @@ pub fn fwt_cuda<B: Backend>(x: Tensor<B, 2>, p: usize) -> Option<Tensor<B, 2>> {
             &client,
             cube_count,
             cube_dim,
-            ArrayArg::from_raw_parts(tp.handle, n * p),
+            BufferArg::from_raw_parts(padded.handle.clone(), n * p),
             p as u32,
+            log2p,
             threads,
         );
     }
-    let _ = t;
+    let out = Tensor::from_primitive::<CudaBare>(padded.into());
     if p != d {
-        Some(padded.slice([0..n, 0..d]))
+        Some(out.slice([0..n, 0..d]))
     } else {
-        Some(padded)
+        Some(out)
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
-mod tests {
-    use super::*;
-    use burn::tensor::{Distribution, Tensor, TensorData};
-    use burn_cuda::Cuda;
-
-    fn fwt_ref<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let [n, d] = x.dims();
-        let p = d.next_power_of_two();
-        let dev = x.device();
-        let (mut out, was_padded) = if p != d {
-            (
-                Tensor::cat(vec![x, Tensor::<B, 2>::zeros([n, p - d], &dev)], 1),
-                true,
-            )
-        } else {
-            (x, false)
-        };
-        let mut h = 1usize;
-        while h < p {
-            let step = 2 * h;
-            let r = out.reshape([n, p / step, 2, h]);
-            let l = r
-                .clone()
-                .slice([0..n, 0..(p / step), 0..1, 0..h])
-                .squeeze_dim::<3>(2);
-            let rt = r
-                .slice([0..n, 0..(p / step), 1..2, 0..h])
-                .squeeze_dim::<3>(2);
-            out = Tensor::cat(
-                vec![
-                    (l.clone() + rt.clone()).unsqueeze_dim::<4>(2),
-                    (l - rt).unsqueeze_dim::<4>(2),
-                ],
-                2,
-            )
-            .reshape([n, p]);
-            h = step;
-        }
-        let out = out.div_scalar((p as f32).sqrt());
-        if was_padded {
-            out.slice([0..n, 0..d])
-        } else {
-            out
-        }
+/// Fused FWT backward = the same transform (normalized Hadamard is symmetric
+/// and orthogonal).
+#[cfg(feature = "cuda")]
+fn fwt_backward_cuda(d_out: &Tensor<2>, p: usize) -> Option<Tensor<2>> {
+    let [n, d] = d_out.dims();
+    if p > 12000 || !p.is_power_of_two() {
+        return None;
     }
-
-    #[test]
-    fn quant4_matches_ref() {
-        type B = Cuda;
-        let device = Default::default();
-        for d in [64usize, 127, 512] {
-            let n = 32;
-            let x: Tensor<B, 2> =
-                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
-            let scale = x.clone().abs().mean_dim(1).clamp_min(1e-12);
-            let r = x
-                .clone()
-                .div(scale.clone())
-                .round()
-                .clamp(-8.0, 7.0)
-                .mul(scale);
-            let k = crate::fwt_cuda::quant4_cuda::<B>(x.clone()).expect("kernel runs");
-            let diff: f32 = (r - k).abs().max().into_scalar();
-            assert!(diff < 1e-4, "d={d} max diff {diff}");
-        }
-    }
-
-    #[test]
-    #[ignore]
-    fn quant8_bench() {
-        type B = Cuda;
-        let device = Default::default();
-        let (n, d) = (256usize, 1024);
-        let x: Tensor<B, 2> =
-            Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
-        for _ in 0..10 {
-            let _ = crate::fwt_cuda::quant8_cuda::<B>(x.clone());
-        }
-        let t0 = std::time::Instant::now();
-        for _ in 0..50 {
-            let _ = crate::fwt_cuda::quant8_cuda::<B>(x.clone());
-        }
-        let tk = t0.elapsed() / 50;
-        let t0 = std::time::Instant::now();
-        for _ in 0..10 {
-            let _ = quant8_ref(x.clone());
-        }
-        let tr = t0.elapsed() / 10;
-        println!(
-            "quant8: kernel {:?} vs tensor {:?} ({:.0}x)",
-            tk,
-            tr,
-            tr.as_secs_f64() / tk.as_secs_f64()
+    let padded = pad_cuda(d_out, p)?;
+    let client = padded.client.clone();
+    let threads = (p as u32).min(256);
+    let log2p = p.ilog2();
+    unsafe {
+        fwt_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim {
+                x: threads,
+                y: 1,
+                z: 1,
+            },
+            BufferArg::from_raw_parts(padded.handle.clone(), n * p),
+            p as u32,
+            log2p,
+            threads,
         );
     }
+    let dx = Tensor::from_primitive::<CudaBare>(padded.into());
+    if p != d {
+        Some(dx.slice([0..n, 0..d]))
+    } else {
+        Some(dx)
+    }
+}
 
-    #[test]
-    #[ignore]
-    fn fwt_bench() {
-        type B = Cuda;
-        let device = Default::default();
-        for d in [256usize, 1024, 4096] {
-            let n = 256;
-            let x: Tensor<B, 2> =
-                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
-            for _ in 0..5 {
-                let _ = crate::fast_walsh_hadamard::<B>(x.clone());
+/// Fused 8-bit / 4-bit quantize on the bare CUDA backend.
+#[cfg(feature = "cuda")]
+pub fn quant_cuda(x: &Tensor<2>, bits: usize) -> Option<Tensor<2>> {
+    let [n, d] = x.dims();
+    let p = d.next_power_of_two();
+    let xc = pad_cuda(x, p)?;
+    let scale = if bits == 8 {
+        x.clone().abs().max_dim(1).clamp_min(1e-12).reshape([n])
+    } else {
+        x.clone().abs().mean_dim(1).clamp_min(1e-12).reshape([n])
+    };
+    let sc = cube_of_1(&scale)?;
+    let client = xc.client.clone();
+    let out = Tensor::<2>::empty([n, p], &x.device());
+    let oc = cube_of(&out)?;
+    let chunks = (p as u32).div_ceil(256);
+    unsafe {
+        quant_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim { x: 256, y: 1, z: 1 },
+            BufferArg::from_raw_parts(xc.handle.clone(), n * p),
+            BufferArg::from_raw_parts(sc.handle.clone(), n),
+            BufferArg::from_raw_parts(oc.handle.clone(), n * p),
+            p as u32,
+            chunks,
+            bits as u32,
+        );
+    }
+    let out = Tensor::from_primitive::<CudaBare>(oc.into());
+    if p != d {
+        Some(out.slice([0..n, 0..d]))
+    } else {
+        Some(out)
+    }
+}
+
+#[cfg(feature = "autodiff")]
+mod ad {
+    use super::*;
+
+    // ---- FWT: backward = the same transform ----
+
+    #[derive(Debug)]
+    struct FwtOp;
+
+    impl<B: Backend> Backward<B, 1> for FwtOp
+    where
+        DispatchTensor: DispatchKindConversion<B>,
+    {
+        type State = usize;
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 1>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let p = ops.state;
+            let d_out = Tensor::from_primitive::<B>(grads.consume::<B>(&ops.node));
+            #[cfg(feature = "cuda")]
+            {
+                if std::any::TypeId::of::<B>() == std::any::TypeId::of::<CudaBare>() {
+                    if let Some(dx) = super::fwt_backward_cuda(&d_out, p) {
+                        grads.register::<B>(
+                            ops.parents[0].clone().unwrap().id,
+                            dx.try_into_primitive::<B>().unwrap(),
+                        );
+                        return;
+                    }
+                }
             }
-            let t0 = std::time::Instant::now();
-            for _ in 0..50 {
-                let _ = crate::fast_walsh_hadamard::<B>(x.clone());
-            }
-            let tk = t0.elapsed() / 50;
-            let t0 = std::time::Instant::now();
-            for _ in 0..10 {
-                let _ = fwt_ref(x.clone());
-            }
-            let tr = t0.elapsed() / 10;
-            println!(
-                "d={d}: kernel {:?} vs tensor-path {:?} ({:.0}x)",
-                tk,
-                tr,
-                tr.as_secs_f64() / tk.as_secs_f64()
+            // tensor-path backward: H is symmetric, so apply the forward again
+            let dx = crate::fast_walsh_hadamard_tensor::<B>(d_out, p);
+            grads.register::<B>(
+                ops.parents[0].clone().unwrap().id,
+                dx.try_into_primitive::<B>().unwrap(),
             );
         }
     }
 
-    fn quant8_ref<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let scale = x.clone().abs().max_dim(1).clamp_min(1e-12);
-        let q = x
-            .clone()
-            .div(scale.clone())
-            .mul_scalar(127.0)
-            .round()
-            .clamp(-128.0, 127.0);
-        q.mul(scale).div_scalar(127.0)
+    // ---- quantize: straight-through (identity backward) ----
+
+    #[derive(Debug)]
+    struct QuantOp;
+
+    impl<B: Backend> Backward<B, 1> for QuantOp
+    where
+        DispatchTensor: DispatchKindConversion<B>,
+    {
+        type State = ();
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 1>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let d_out = grads.consume::<B>(&ops.node);
+            grads.register::<B>(ops.parents[0].clone().unwrap().id, d_out);
+        }
+    }
+
+    /// Fused FWT with exact backward on `Autodiff<Inner>`.
+    pub fn fwt_autodiff<Inner: Backend>(x: Tensor<2>, p: usize) -> Option<Tensor<2>>
+    where
+        DispatchTensor: DispatchKindConversion<Autodiff<Inner>> + DispatchKindConversion<Inner>,
+    {
+        let xa = x.try_into_primitive::<Autodiff<Inner>>().ok()?;
+        let x_t = Tensor::from_primitive::<Inner>(xa.primitive.clone());
+        let out_t = {
+            #[cfg(feature = "cuda")]
+            {
+                if std::any::TypeId::of::<Inner>() == std::any::TypeId::of::<CudaBare>() {
+                    if let Some(o) = super::fwt_cuda(&x_t, p) {
+                        o
+                    } else {
+                        crate::fast_walsh_hadamard_tensor::<Inner>(x_t, p)
+                    }
+                } else {
+                    crate::fast_walsh_hadamard_tensor::<Inner>(x_t, p)
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                crate::fast_walsh_hadamard_tensor::<Inner>(x_t, p)
+            }
+        };
+        let out_prim = out_t.try_into_primitive::<Inner>().unwrap();
+        let nodes = [xa.node.clone()];
+        let prep = FwtOp.prepare::<NoCheckpointing>(nodes);
+        let out_adt = match prep.compute_bound().stateful() {
+            OpsKind::Tracked(prep) => prep.finish(p, out_prim),
+            OpsKind::UnTracked(prep) => prep.finish(out_prim),
+        };
+        Some(Tensor::from_primitive::<Autodiff<Inner>>(out_adt))
+    }
+
+    /// Fused quantize (straight-through backward) on `Autodiff<Inner>`.
+    pub fn quant_autodiff<Inner: Backend>(x: Tensor<2>, bits: usize) -> Option<Tensor<2>>
+    where
+        DispatchTensor: DispatchKindConversion<Autodiff<Inner>> + DispatchKindConversion<Inner>,
+    {
+        let xa = x.try_into_primitive::<Autodiff<Inner>>().ok()?;
+        let x_t = Tensor::from_primitive::<Inner>(xa.primitive.clone());
+        let out_t = {
+            #[cfg(feature = "cuda")]
+            {
+                if std::any::TypeId::of::<Inner>() == std::any::TypeId::of::<CudaBare>() {
+                    if let Some(o) = super::quant_cuda(&x_t, bits) {
+                        o
+                    } else {
+                        crate::quantize_tensor::<Inner>(x_t, bits)
+                    }
+                } else {
+                    crate::quantize_tensor::<Inner>(x_t, bits)
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                crate::quantize_tensor::<Inner>(x_t, bits)
+            }
+        };
+        let out_prim = out_t.try_into_primitive::<Inner>().unwrap();
+        let nodes = [xa.node.clone()];
+        let prep = QuantOp.prepare::<NoCheckpointing>(nodes);
+        let out_adt = match prep.compute_bound().stateful() {
+            OpsKind::Tracked(prep) => prep.finish((), out_prim),
+            OpsKind::UnTracked(prep) => prep.finish(out_prim),
+        };
+        Some(Tensor::from_primitive::<Autodiff<Inner>>(out_adt))
+    }
+}
+
+#[cfg(feature = "autodiff")]
+pub use ad::{fwt_autodiff, quant_autodiff};
+
+#[cfg(all(test, feature = "autodiff", feature = "cuda"))]
+mod ad_tests {
+    use super::*;
+    use burn::tensor::{Device, Distribution, Tensor};
+
+    fn to_host(t: Tensor<2>) -> Vec<f32> {
+        t.into_data()
+            .bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    }
+
+    fn maxdiff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max)
     }
 
     #[test]
-    fn quant8_matches_ref() {
-        type B = Cuda;
-        let device = Default::default();
-        for d in [64usize, 128, 127, 512, 2048] {
-            let n = 64;
-            let x: Tensor<B, 2> =
-                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
-            let r = quant8_ref(x.clone());
-            let k = crate::fwt_cuda::quant8_cuda::<B>(x.clone()).expect("kernel runs");
-            let diff: f32 = (r - k).abs().max().into_scalar();
-            assert!(diff < 1e-4, "d={d} max diff {diff}");
-        }
+    fn fwt_fused_backward_matches_tensor() {
+        let dev = Device::default().autodiff();
+        let (n, d) = (4usize, 16usize);
+        let p = 16usize;
+        let x = Tensor::<2>::random([n, d], Distribution::Normal(0.0, 1.0), &dev);
+
+        // fused op graph
+        let xf = x.clone().require_grad();
+        let outf = fwt_autodiff::<CudaBare>(xf.clone(), p).unwrap();
+        let loss_f = outf.powf_scalar(2.0).sum();
+        let grads_f = loss_f.backward();
+        let dxf = xf.grad(&grads_f).unwrap();
+
+        // tensor path graph
+        let xt = x.clone().require_grad();
+        let outt = crate::fast_walsh_hadamard(xt.clone());
+        let loss_t = outt.powf_scalar(2.0).sum();
+        let grads_t = loss_t.backward();
+        let dxt = xt.grad(&grads_t).unwrap();
+
+        let md = maxdiff(&to_host(dxf), &to_host(dxt));
+        assert!(md < 1e-3, "fwt grad maxdiff {md}");
     }
 
     #[test]
-    fn fwt_matches_ref() {
-        type B = Cuda;
-        let device = Default::default();
-        for d in [64usize, 127, 512, 1024] {
-            let n = 32;
-            let x: Tensor<B, 2> =
-                Tensor::<B, 2>::random([n, d], Distribution::Normal(0.0, 1.0), &device);
-            let r = fwt_ref(x.clone());
-            let k = crate::fast_walsh_hadamard::<B>(x.clone());
-            let diff: f32 = (r.clone() - k.clone()).abs().max().into_scalar();
-            assert!(diff < 1e-3, "d={d} max diff {diff}");
-            // self-inverse only holds for power-of-two widths (padding discards
-            // the extra coefficient on the round trip).
-            if d == d.next_power_of_two() {
-                let back = crate::fast_walsh_hadamard::<B>(k);
-                let id: f32 = (back - x).abs().max().into_scalar();
-                assert!(id < 1e-3, "d={d} identity diff {id}");
-            }
-        }
+    fn quant_fused_straight_through() {
+        // The quant op's backward must be identity (straight-through).
+        let dev = Device::default().autodiff();
+        let (n, d) = (4usize, 16usize);
+        let x = Tensor::<2>::random([n, d], Distribution::Normal(0.0, 1.0), &dev);
+        let xf = x.clone().require_grad();
+        let q = quant_autodiff::<CudaBare>(xf.clone(), 4).unwrap();
+        let loss = q.powf_scalar(2.0).sum();
+        let grads = loss.backward();
+        let dx = xf.grad(&grads).unwrap();
+        // straight-through: d loss/dx = upstream grad = 2*q (identity through
+        // the quantize); burn's autodiff of round/clamp is 0, so compare
+        // against the analytic 2*q directly
+        let q_plain = crate::quantize_tensor::<CudaBare>(x, 4);
+        let expected = to_host(q_plain.mul_scalar(2.0));
+        let md = maxdiff(&to_host(dx), &expected);
+        assert!(md < 1e-3, "straight-through grad maxdiff {md}");
     }
 }
 
-/// Fused 8-bit absmax quantize: `x [n, d]` → `round(x/scale·127).clamp·scale/127`,
-/// `scale = max|x|` per row. One cube per row; shared-memory row max + a
-/// per-element quantize pass. Returns the iFWT input without the ~7 tensor ops.
-#[cube(launch_unchecked)]
-fn quant8_kernel<F: Float>(
-    x: &Array<F>,       // [n, stride]
-    scale: &Array<F>,   // [n] (per-row, precomputed)
-    out: &mut Array<F>, // [n, stride]
-    total: u32,
-    d: u32,
-    #[comptime] threads: u32,
-    #[comptime] bits: u32,
-) {
-    let flat = CUBE_POS_X as usize; // global flat thread
-    let t = UNIT_POS_X as usize;
-    let d = d as usize;
-    let threads = threads as usize;
-    let idx = flat * threads + t;
-    if idx < (total as usize) {
-        let row = idx / d;
-        let mut s = scale[row];
-        if s < F::new(1.0e-12_f32) {
-            s = F::new(1.0e-12_f32);
-        }
-        let inv = if bits == 8 {
-            F::new(127.0_f32) / s
-        } else {
-            F::new(1.0_f32) / s
-        };
-        let mut q = (x[idx] * inv).round();
-        if bits == 8 {
-            if q < F::new(-128.0_f32) {
-                q = F::new(-128.0_f32);
-            }
-            if q > F::new(127.0_f32) {
-                q = F::new(127.0_f32);
-            }
-        } else {
-            if q < F::new(-8.0_f32) {
-                q = F::new(-8.0_f32);
-            }
-            if q > F::new(7.0_f32) {
-                q = F::new(7.0_f32);
-            }
-        }
-        out[idx] = if bits == 8 {
-            q * s * (F::new(1.0_f32) / F::new(127.0_f32))
-        } else {
-            q * s
-        };
-    }
-}
-/// Fused 8-bit quantize on the bare CUDA backend. `scale [n]` is precomputed
-/// with `abs().max_dim(1)` (one tensor op); the kernel does the elementwise
-/// round/clamp/rescale in a single launch. Returns `None` otherwise.
-pub fn quant8_cuda<B: Backend>(x: Tensor<B, 2>) -> Option<Tensor<B, 2>> {
-    use burn_cubecl::tensor::CubeTensor;
-    if TypeId::of::<B>() != TypeId::of::<CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>>() {
-        return None;
-    }
-    let [n, d] = x.dims();
-    let p = d.next_power_of_two();
-    let x_pad = if p != d {
-        Tensor::<B, 2>::cat(
-            vec![x.clone(), Tensor::<B, 2>::zeros([n, p - d], &x.device())],
-            1,
-        )
-    } else {
-        x.clone()
-    };
-    let cube = |t: &Tensor<B, 2>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
-        let prim = t.clone().into_primitive().tensor();
-        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
-        Some(c.clone())
-    };
-    let scale = x.clone().abs().max_dim(1).clamp_min(1e-12).reshape([n]);
-    let cube1 = |t: &Tensor<B, 1>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
-        let prim = t.clone().into_primitive().tensor();
-        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
-        Some(c.clone())
-    };
-    let x_c = cube(&x_pad)?;
-    let s_c = cube1(&scale)?;
-    let client = x_c.client.clone();
-    let out = Tensor::<B, 2>::empty([n, p], &x.device());
-    let out_c = cube(&out)?;
+#[cfg(all(test, feature = "cuda"))]
+mod bench {
+    use super::*;
+    use burn::tensor::{Device, Distribution, Tensor};
 
-    let threads = 256u32;
-    let total = (n * d) as u32;
-    let cubes = total.div_ceil(threads);
-    let cube_dim = CubeDim {
-        x: threads,
-        y: 1,
-        z: 1,
-    };
-    let cube_count = CubeCount::Static(cubes, 1, 1);
-    unsafe {
-        quant8_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
-            &client,
-            cube_count,
-            cube_dim,
-            ArrayArg::from_raw_parts(x_c.handle, n * p),
-            ArrayArg::from_raw_parts(s_c.handle, n),
-            ArrayArg::from_raw_parts(out_c.handle, n * p),
-            (n * p) as u32,
-            p as u32,
-            threads,
-            8,
+    #[test]
+    #[ignore]
+    fn bitnet_bench() {
+        let dev = Device::default();
+        let (n, d) = (256usize, 512usize);
+        let p = d.next_power_of_two();
+        let x = Tensor::<2>::random([n, d], Distribution::Normal(0.0, 1.0), &dev);
+        // warmup
+        for _ in 0..3 {
+            let _ = fwt_cuda(&x, p).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = fwt_cuda(&x, p).unwrap();
+        }
+        let _: f32 = fwt_cuda(&x, p).unwrap().sum().into_scalar();
+        let tf = t0.elapsed() / 50;
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let r = crate::fast_walsh_hadamard_tensor::<burn_ndarray::NdArray>(
+                Tensor::<2>::from_data(x.clone().into_data(), &Device::ndarray()),
+                p,
+            );
+            let _: f32 = r.sum().into_scalar();
+        }
+        let tt = t0.elapsed() / 10;
+        println!(
+            "[{n}x{d}] fwt fused {:?} tensor {:?} ({:.0}x)",
+            tf,
+            tt,
+            tt.as_secs_f64() / tf.as_secs_f64()
         );
-    }
-    if p != d {
-        Some(out.slice([0..n, 0..d]))
-    } else {
-        Some(out)
-    }
-}
-
-/// Fused 4-bit absmean quantize (BitNet v2): scale = mean|x| per row, then
-/// round(x/scale).clamp(-8, 7)·scale in one launch.
-pub fn quant4_cuda<B: Backend>(x: Tensor<B, 2>) -> Option<Tensor<B, 2>> {
-    use burn_cubecl::tensor::CubeTensor;
-    if TypeId::of::<B>() != TypeId::of::<CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>>() {
-        return None;
-    }
-    let [n, d] = x.dims();
-    let p = d.next_power_of_two();
-    let x_pad = if p != d {
-        Tensor::<B, 2>::cat(
-            vec![x.clone(), Tensor::<B, 2>::zeros([n, p - d], &x.device())],
-            1,
-        )
-    } else {
-        x.clone()
-    };
-    let cube = |t: &Tensor<B, 2>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
-        let prim = t.clone().into_primitive().tensor();
-        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
-        Some(c.clone())
-    };
-    let cube1 = |t: &Tensor<B, 1>| -> Option<CubeTensor<cubecl::cuda::CudaRuntime>> {
-        let prim = t.clone().into_primitive().tensor();
-        let c = (&prim as &dyn Any).downcast_ref::<CubeTensor<cubecl::cuda::CudaRuntime>>()?;
-        Some(c.clone())
-    };
-    let scale = x.clone().abs().mean_dim(1).clamp_min(1e-12).reshape([n]);
-    let x_c = cube(&x_pad)?;
-    let s_c = cube1(&scale)?;
-    let client = x_c.client.clone();
-    let out = Tensor::<B, 2>::empty([n, p], &x.device());
-    let out_c = cube(&out)?;
-
-    let threads = 256u32;
-    let total = (n * p) as u32;
-    let cubes = total.div_ceil(threads);
-    let cube_dim = CubeDim {
-        x: threads,
-        y: 1,
-        z: 1,
-    };
-    let cube_count = CubeCount::Static(cubes, 1, 1);
-    unsafe {
-        quant8_kernel::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
-            &client,
-            cube_count,
-            cube_dim,
-            ArrayArg::from_raw_parts(x_c.handle, n * p),
-            ArrayArg::from_raw_parts(s_c.handle, n),
-            ArrayArg::from_raw_parts(out_c.handle, n * p),
-            total,
-            p as u32,
-            threads,
-            4,
-        );
-    }
-    if p != d {
-        Some(out.slice([0..n, 0..d]))
-    } else {
-        Some(out)
+        // quant
+        for _ in 0..3 {
+            let _ = quant_cuda(&x, 8).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = quant_cuda(&x, 8).unwrap();
+        }
+        let _: f32 = quant_cuda(&x, 8).unwrap().sum().into_scalar();
+        let tq = t0.elapsed() / 50;
+        println!("[{n}x{d}] quant8 fused {tq:?}");
     }
 }

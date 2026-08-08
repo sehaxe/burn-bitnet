@@ -3,24 +3,31 @@ name = "burn-bitnet"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0"
-description = "BitNet quantization family for Burn - b1.58 ternary weights + v2 Hadamard activations"
-keywords = ["burn", "bitnet", "quantization", "hadamard", "1-bit"]
+description = "BitNet quantization family for Burn - ternary, 8/4-bit absmax/absmean with Fast Walsh-Hadamard rotation"
+keywords = ["burn", "bitnet", "quantization", "hadamard", "transformer"]
 repository = "https://github.com/sehaxe/burn-bitnet"
 homepage = "https://github.com/sehaxe/burn-bitnet"
 readme = "README.md"
 
 [features]
 default = ["std"]
-std = ["burn/std", "burn-tensor/std"]
-cuda = ["dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl"]
+std = ["burn/std", "burn-tensor/std", "burn/cpu"]
+cuda = ["dep:burn-cuda", "dep:burn-cubecl", "dep:cubecl", "burn/cuda", "burn-tensor/cuda"]
+autodiff = ["burn/autodiff", "burn-tensor/std", "dep:burn-autodiff"]
 
 [dependencies]
-burn = { version = "0.21", default-features = false }
-burn-tensor = "0.21"
-burn-cuda = { version = "0.21", optional = true, default-features = false }
-burn-cubecl = { version = "0.21", optional = true }
-cubecl = { version = "0.10", optional = true, default-features = false, features = ["std"] }
+burn = { version = "0.22.0-pre.1", default-features = false, features = ["std", "extension"] }
+burn-tensor = { version = "0.22.0-pre.1", default-features = false }
+burn-autodiff = { version = "0.22.0-pre.1", default-features = false, features = ["std"], optional = true }
+burn-cuda = { version = "0.22.0-pre.1", optional = true, default-features = false }
+burn-cubecl = { version = "0.22.0-pre.1", optional = true, default-features = false }
+cubecl = { version = "0.11.0-pre.1", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
-burn-ndarray = { version = "0.21", features = ["blas-openblas"] }
-burn = { version = "0.21", features = ["ndarray"] }
+burn-ndarray = { version = "0.22.0-pre.1", features = ["blas-openblas"] }
+burn-autodiff = { version = "0.22.0-pre.1", default-features = false, features = ["std"] }
+burn-cuda = { version = "0.22.0-pre.1", default-features = false }
+burn = { version = "0.22.0-pre.1", default-features = false, features = ["ndarray", "autodiff", "cuda", "extension"] }
+
+[package.metadata.docs.rs]
+all-features = true

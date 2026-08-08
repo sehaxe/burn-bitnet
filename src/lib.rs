@@ -7,19 +7,41 @@
 //! | `bitnet_v2_quantize` | v2 (2025) | Hadamard + absmax/absmean |
 //! | `fast_walsh_hadamard` | v2 (2025) | FWHT O(n log n) |
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "autodiff"))]
 pub mod fwt_cuda;
-use burn::tensor::{backend::Backend, Tensor};
+use burn::tensor::Tensor;
 
-pub fn fast_walsh_hadamard<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
-    let [n, d] = x.dims();
+pub fn fast_walsh_hadamard(x: Tensor<2>) -> Tensor<2> {
+    let [_, d] = x.dims();
     let p = d.next_power_of_two();
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "cuda", feature = "autodiff"))]
     {
-        if let Some(r) = crate::fwt_cuda::fwt_cuda::<B>(x.clone(), p) {
+        type CudaBare = burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime>;
+        if let Some(r) = crate::fwt_cuda::fwt_autodiff::<CudaBare>(x.clone(), p) {
             return r;
         }
     }
+    #[cfg(feature = "cuda")]
+    {
+        if let Some(r) = crate::fwt_cuda::fwt_cuda(&x, p) {
+            return r;
+        }
+    }
+    fast_walsh_hadamard_tensor_body(x)
+}
+
+/// Pure tensor-path FWT (shared by the autodiff fallback). `p` is ignored: the
+/// row width's next power of two is derived from the tensor itself.
+pub fn fast_walsh_hadamard_tensor<B: burn::backend::Backend>(x: Tensor<2>, _p: usize) -> Tensor<2>
+where
+    burn::tensor::DispatchTensor: burn::backend::DispatchKindConversion<B>,
+{
+    fast_walsh_hadamard_tensor_body(x)
+}
+
+fn fast_walsh_hadamard_tensor_body(x: Tensor<2>) -> Tensor<2> {
+    let [n, d] = x.dims();
+    let p = d.next_power_of_two();
     let dev = x.device();
     let (x_pad, was_padded) = if p != d {
         (
@@ -59,7 +81,7 @@ pub fn fast_walsh_hadamard<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     }
 }
 
-pub fn weight_quant_ternary<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
+pub fn weight_quant_ternary(w: Tensor<2>) -> Tensor<2> {
     let scale = w.clone().abs().mean().unsqueeze_dims(&[0, 0]);
     let mean = w.clone().mean().unsqueeze_dims(&[0, 0]);
     let u = w.clone().sub(mean).sign().mul(scale);
@@ -67,7 +89,7 @@ pub fn weight_quant_ternary<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
     w.add(u.sub(base))
 }
 
-pub fn activation_quant_8bit<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+pub fn activation_quant_8bit(x: Tensor<3>) -> Tensor<3> {
     let [b, t, d] = x.dims();
     let flat = x.clone().reshape([b * t, d]);
     let scale = flat.clone().abs().max_dim(1).clamp_min(1e-5);
@@ -83,7 +105,7 @@ pub fn activation_quant_8bit<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
     x.add(y.sub(base))
 }
 
-pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B, 3> {
+pub fn bitnet_v2_quantize(x: Tensor<3>, bits: usize) -> Tensor<3> {
     if bits >= 16 {
         return x;
     }
@@ -91,9 +113,20 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
     let flat = x.clone().reshape([b * t, d]);
     let rotated = fast_walsh_hadamard(flat);
     let deq_rot = if bits >= 8 {
+        #[cfg(all(feature = "cuda", feature = "autodiff"))]
+        {
+            type CudaBare = burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime>;
+            if let Some(quant) = crate::fwt_cuda::quant_autodiff::<CudaBare>(rotated.clone(), 8) {
+                return x.clone().add(
+                    fast_walsh_hadamard(quant)
+                        .reshape([b, t, d])
+                        .sub(x.clone().detach()),
+                );
+            }
+        }
         #[cfg(feature = "cuda")]
         {
-            if let Some(quant) = crate::fwt_cuda::quant8_cuda::<B>(rotated.clone()) {
+            if let Some(quant) = crate::fwt_cuda::quant_cuda(&rotated, 8) {
                 return x.clone().add(
                     fast_walsh_hadamard(quant)
                         .reshape([b, t, d])
@@ -113,9 +146,20 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
         // BitNet v2: 4-bit uses per-token ABSMEAN scale (the Hadamard rotation
         // suppresses outliers so absmean is safe). q = round(x/scale) already
         // lands in [-8,7] (no x127 pre-scaling — that's the absmax convention).
+        #[cfg(all(feature = "cuda", feature = "autodiff"))]
+        {
+            type CudaBare = burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime>;
+            if let Some(quant) = crate::fwt_cuda::quant_autodiff::<CudaBare>(rotated.clone(), 4) {
+                return x.clone().add(
+                    fast_walsh_hadamard(quant)
+                        .reshape([b, t, d])
+                        .sub(x.clone().detach()),
+                );
+            }
+        }
         #[cfg(feature = "cuda")]
         {
-            if let Some(quant) = crate::fwt_cuda::quant4_cuda::<B>(rotated.clone()) {
+            if let Some(quant) = crate::fwt_cuda::quant_cuda(&rotated, 4) {
                 return x.clone().add(
                     fast_walsh_hadamard(quant)
                         .reshape([b, t, d])
@@ -132,26 +176,47 @@ pub fn bitnet_v2_quantize<B: Backend>(x: Tensor<B, 3>, bits: usize) -> Tensor<B,
     x.add(y.sub(base))
 }
 
-pub fn quantize_4bit<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+/// Pure tensor-path elementwise quantize (autodiff fallback): absmax/absmean
+/// scale then round/clamp/rescale. Straight-through is applied by callers.
+pub fn quantize_tensor<B: burn::backend::Backend>(x: Tensor<2>, bits: usize) -> Tensor<2>
+where
+    burn::tensor::DispatchTensor: burn::backend::DispatchKindConversion<B>,
+{
+    let scale = if bits == 8 {
+        x.clone().abs().max_dim(1).clamp_min(1e-12)
+    } else {
+        x.clone().abs().mean_dim(1).clamp_min(1e-12)
+    };
+    if bits == 8 {
+        x.div(scale.clone())
+            .mul_scalar(127.0)
+            .round()
+            .clamp(-128.0, 127.0)
+            .div_scalar(127.0)
+            .mul(scale)
+    } else {
+        x.div(scale.clone()).round().clamp(-8.0, 7.0).mul(scale)
+    }
+}
+
+pub fn quantize_4bit(x: Tensor<3>) -> Tensor<3> {
     bitnet_v2_quantize(x, 4)
 }
-pub fn quantize_8bit<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+pub fn quantize_8bit(x: Tensor<3>) -> Tensor<3> {
     bitnet_v2_quantize(x, 8)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::Distribution;
-    use burn_ndarray::{NdArray, NdArrayDevice};
-    type B = NdArray;
-    fn dev() -> NdArrayDevice {
-        NdArrayDevice::default()
+    use burn::tensor::{Distribution, Tensor};
+    fn dev() -> burn::tensor::Device {
+        burn::tensor::Device::default()
     }
 
     #[test]
     fn hadamard_roundtrip() {
-        let x = Tensor::<B, 2>::ones([4, 8], &dev());
+        let x = Tensor::<2>::ones([4, 8], &dev());
         let h2x = fast_walsh_hadamard(fast_walsh_hadamard(x));
         let v: Vec<f32> = h2x
             .into_data()
@@ -166,14 +231,13 @@ mod tests {
 
     #[test]
     fn hadamard_non_power_of_two() {
-        let h2x =
-            fast_walsh_hadamard::<B>(fast_walsh_hadamard(Tensor::<B, 2>::ones([2, 7], &dev())));
+        let h2x = fast_walsh_hadamard(fast_walsh_hadamard(Tensor::<2>::ones([2, 7], &dev())));
         assert_eq!(h2x.dims(), [2, 7]);
     }
 
     #[test]
     fn weight_ternary_values() {
-        let q = weight_quant_ternary(Tensor::<B, 2>::random(
+        let q = weight_quant_ternary(Tensor::<2>::random(
             [4, 16],
             Distribution::Normal(0.0, 0.5),
             &dev(),
@@ -196,7 +260,7 @@ mod tests {
     #[test]
     fn activation_8bit_shape() {
         assert_eq!(
-            activation_quant_8bit(Tensor::<B, 3>::random(
+            activation_quant_8bit(Tensor::<3>::random(
                 [2, 8, 64],
                 Distribution::Normal(0.0, 1.0),
                 &dev()
@@ -208,7 +272,7 @@ mod tests {
 
     #[test]
     fn v2_4bit_roundtrip() {
-        let x = Tensor::<B, 3>::random([2, 8, 32], Distribution::Normal(0.0, 1.0), &dev());
+        let x = Tensor::<3>::random([2, 8, 32], Distribution::Normal(0.0, 1.0), &dev());
         let q = quantize_4bit(x.clone());
         let rel_err: f32 = (x - q).powf_scalar(2.0).mean().into_scalar();
         assert!(
@@ -219,7 +283,7 @@ mod tests {
 
     #[test]
     fn v2_8bit_roundtrip() {
-        let x = Tensor::<B, 3>::random([2, 16, 128], Distribution::Normal(0.0, 1.0), &dev());
+        let x = Tensor::<3>::random([2, 16, 128], Distribution::Normal(0.0, 1.0), &dev());
         let q = quantize_8bit(x.clone());
         let rel_err: f32 = (x - q).powf_scalar(2.0).mean().into_scalar();
         assert!(
@@ -230,7 +294,7 @@ mod tests {
 
     #[test]
     fn v2_pass_through() {
-        let x = Tensor::<B, 3>::random([1, 4, 16], Distribution::Normal(0.0, 1.0), &dev());
+        let x = Tensor::<3>::random([1, 4, 16], Distribution::Normal(0.0, 1.0), &dev());
         let q = bitnet_v2_quantize(x.clone(), 16);
         let d: Vec<f32> = (x - q)
             .into_data()

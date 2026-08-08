@@ -79,3 +79,27 @@ The FWT runs the log-p butterfly rounds in shared memory (one cube per row,
 `sync_cube` between rounds); the quantize is a single elementwise launch with
 the per-row scale precomputed. Both are wired into `bitnet_v2_quantize` on the
 bare CUDA backend (verified vs reference, d 64..2048).
+
+## Training (burn 0.22, autodiff)
+
+Under an autodiff backend (`Autodiff<Cuda>`) the fused kernels register as
+single tracked nodes so the same CUDA kernels run during training:
+
+- `fast_walsh_hadamard`: exact backward = the same transform (the normalized
+  Hadamard matrix is symmetric and orthogonal).
+- 8/4-bit quantize: straight-through backward (identity gradient; the lib
+  applies the `x + (q - x.detach())` pass-through at the outer level).
+- Verified fused backward == tensor-path backward (<1e-3).
+
+## Performance (RTX 3090, CUDA, burn 0.22)
+
+| Op | Tensor path | Fused | Speedup |
+|----|-------------|-------|---------|
+| FWT [256, 512] | 8.72 ms | **1.64 ms** | **5.3×** |
+| quant8 [256, 512] | ~11 ms (scale+passes) | **4.1 ms** | ~2.7× |
+
+The FWT kernel runs the log-p butterfly rounds in shared memory (one cube per
+row, comptime round loop, `sync_cube()` between rounds); the quant kernel is
+one elementwise launch with the per-row scale precomputed. Note: the FWT
+kernel is in-place, so it always operates on an internal copy (the caller's
+tensor is never aliased — this was a real corruption bug when `p == d`).
